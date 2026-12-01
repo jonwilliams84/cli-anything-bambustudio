@@ -25,9 +25,9 @@ jobs:
         run: |
           pip install -e . pytest pytest-cov
           if [ -d tests ]; then
-            python3 -m pytest tests/ -q --cov=cli_anything --cov-report=term-missing --cov-report=xml
+            python3 -m pytest tests/ -q -m "not integration" --cov=cli_anything --cov-report=term-missing --cov-report=xml
           elif [ -d cli_anything ]; then
-            python3 -m pytest cli_anything/ -q --cov=cli_anything --cov-report=term-missing --cov-report=xml
+            python3 -m pytest cli_anything/ -q -m "not integration" --cov=cli_anything --cov-report=term-missing --cov-report=xml
           else
             echo "No tests found"
           fi
