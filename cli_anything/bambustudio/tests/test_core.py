@@ -249,6 +249,25 @@ class TestThreeMF:
         assert p.model_settings() == {"objects": [], "plates": []}
         assert p.slice_info() is None
 
+    def test_entity_declaration_rejected(self, tmp_path):
+        # A DOCTYPE entity declaration (XXE / billion laughs) must be rejected
+        # as a clean ThreeMFError by every XML entry point, never expanded.
+        evil = '<?xml version="1.0"?><!DOCTYPE model [<!ENTITY xxe "boom">]>'
+        evil += MODEL_XML.replace("BambuStudio-01.10.01.50", "&xxe;")
+        with pytest.raises(ThreeMFError, match="not valid XML"):
+            Project3MF(make_3mf(tmp_path / "evil.3mf", model=evil)).application()
+        evil_settings = '<?xml version="1.0"?><!DOCTYPE config [<!ENTITY xxe "boom">]>'
+        evil_settings += MODEL_SETTINGS_XML
+        with pytest.raises(ThreeMFError, match="not valid XML"):
+            Project3MF(
+                make_3mf(tmp_path / "evil2.3mf", model_settings=evil_settings)
+            ).model_settings()
+        with pytest.raises(ThreeMFError, match="not valid XML"):
+            parse_slice_info(
+                b'<?xml version="1.0"?><!DOCTYPE config [<!ENTITY x "1">]>'
+                b'<config><plate><metadata key="index" value="&x;"/></plate></config>'
+            )
+
 
 # ── project ───────────────────────────────────────────────────────────────
 
@@ -827,6 +846,14 @@ class TestCLIInProcess:
     def test_missing_file_is_usage_error(self, tmp_path):
         r = _run(["project", "info", str(tmp_path / "nope.3mf")])
         assert r.exit_code == 2
+
+    def test_entity_declaration_is_clean_cli_error(self, tmp_path):
+        evil = '<?xml version="1.0"?><!DOCTYPE model [<!ENTITY xxe "boom">]>'
+        evil += MODEL_XML.replace("BambuStudio-01.10.01.50", "&xxe;")
+        r = _run(["project", "info", make_3mf(tmp_path / "evil.3mf", model=evil)])
+        assert r.exit_code == 1
+        assert "not valid XML" in r.output
+        assert "Traceback" not in r.output
 
     def test_repl_injects_open_project(self):
         inj = cli_mod._inject_project

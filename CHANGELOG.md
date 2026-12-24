@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+- XML inside 3MF archives is now parsed with `defusedxml` instead of
+  `xml.etree.ElementTree`, so a 3MF containing a DOCTYPE entity declaration (XXE / billion laughs)
+  is rejected with a clean CLI error instead of being expanded.
+
 ## [1.0.0] — 2026-12-01
 
 - First release: the Bambu Studio harness.

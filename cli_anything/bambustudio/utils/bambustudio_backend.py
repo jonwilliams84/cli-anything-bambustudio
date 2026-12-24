@@ -25,7 +25,7 @@ import platform
 import re
 import shutil
 import struct
-import subprocess
+import subprocess  # nosec B404 - only runs argv lists, never a shell
 from pathlib import Path
 from typing import Any
 
@@ -118,7 +118,9 @@ def to_windows_path(path: str) -> str:
         return f"{m.group(1).upper()}:{rest}"
     wslpath = shutil.which("wslpath")
     if wslpath:
-        out = subprocess.run([wslpath, "-w", p], capture_output=True, text=True, check=False)  # noqa: S603
+        out = subprocess.run(  # nosec B603 - argv list, no shell; wslpath from PATH  # noqa: S603
+            [wslpath, "-w", p], capture_output=True, text=True, check=False
+        )
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     raise RuntimeError(f"cannot convert {p} to a Windows path (no wslpath)")
@@ -284,7 +286,7 @@ def windows_user_profile() -> str | None:
     cmd = shutil.which("cmd.exe") or "/mnt/c/Windows/System32/cmd.exe"
     if os.path.exists(cmd):
         try:
-            out = subprocess.run(  # noqa: S603
+            out = subprocess.run(  # nosec B603 - argv list, no shell; fixed args  # noqa: S603
                 [cmd, "/c", "echo %USERPROFILE%"],
                 capture_output=True,
                 text=True,
@@ -369,7 +371,7 @@ def resolve_datadir(cfg: dict[str, Any], workdir: str, version: str | None = Non
 def run(exe: str, args: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
     """Run the real Bambu Studio with an argv list (never a shell)."""
     try:
-        return subprocess.run(  # noqa: S603
+        return subprocess.run(  # nosec B603 - argv list, no shell  # noqa: S603
             [exe, *args], capture_output=True, text=True, timeout=timeout, check=False
         )
     except subprocess.TimeoutExpired as exc:

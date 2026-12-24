@@ -319,7 +319,7 @@ def set_extruder(
     md = next((m for m in target.findall("metadata") if m.get("key") == "extruder"), None)
     old = md.get("value") if md is not None else None
     if md is None:
-        import xml.etree.ElementTree as ET  # noqa: S405 - building, not parsing
+        import xml.etree.ElementTree as ET  # nosec B405 - building only, never parsing  # noqa: S405
 
         md = ET.SubElement(target, "metadata", {"key": "extruder", "value": str(filament)})
         # keep metadata before <part>/<mesh_stat> children as Bambu writes it
@@ -393,7 +393,7 @@ def rename_plate(proj: Project3MF, plate_id: int, name: str) -> dict[str, Any]:
             md = mds.get("plater_name")
             old = md.get("value") if md is not None else None
             if md is None:
-                import xml.etree.ElementTree as ET  # noqa: S405
+                import xml.etree.ElementTree as ET  # nosec B405 - building only, never parsing  # noqa: S405
 
                 md = ET.Element("metadata", {"key": "plater_name", "value": name})
                 plate.insert(1, md)

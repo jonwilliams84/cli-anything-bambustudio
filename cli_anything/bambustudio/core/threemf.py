@@ -25,11 +25,12 @@ import io
 import json
 import os
 import tempfile
-import xml.etree.ElementTree as ET  # noqa: S405 - used only to BUILD/serialise XML
+import xml.etree.ElementTree as ET  # nosec B405 - used only to BUILD/serialise XML, never to parse untrusted input  # noqa: S405
 import zipfile
 from typing import Any
 
 from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
 
 MODEL_PATH = "3D/3dmodel.model"
 PROJECT_SETTINGS = "Metadata/project_settings.config"
@@ -54,6 +55,19 @@ PART_SUBTYPES = (
 
 class ThreeMFError(RuntimeError):
     pass
+
+
+def _parse_xml(data: bytes, entry: str):
+    """Parse untrusted 3MF XML with defusedxml; surface rejections as ThreeMFError.
+
+    defusedxml raises DefusedXmlException (e.g. EntitiesForbidden for a DOCTYPE
+    entity declaration) and ParseError for malformed XML; both must reach the
+    CLI as a clean error, not a traceback.
+    """
+    try:
+        return SafeET.fromstring(data)
+    except (DefusedXmlException, SafeET.ParseError) as exc:
+        raise ThreeMFError(f"{entry} is not valid XML: {exc}") from exc
 
 
 def _int(v: Any, default: int | None = None) -> int | None:
@@ -146,7 +160,7 @@ class Project3MF:
     def model_settings_root(self):
         if not self.has(MODEL_SETTINGS):
             return None
-        return SafeET.fromstring(self.read(MODEL_SETTINGS))
+        return _parse_xml(self.read(MODEL_SETTINGS), MODEL_SETTINGS)
 
     def set_model_settings_root(self, root) -> None:
         body = ET.tostring(root, encoding="unicode")
@@ -176,17 +190,20 @@ class Project3MF:
             data = self._data[name]
             if b"paint_color" not in data:
                 continue
-            current: int | None = None
-            for _ev, el in SafeET.iterparse(io.BytesIO(data), events=("start",)):
-                if el.tag == f"{{{CORE_NS}}}object":
-                    current = _int(el.get("id"))
-                elif el.tag == f"{{{CORE_NS}}}triangle" and el.get("paint_color"):
-                    out.add(("/" + name, current))
+            try:
+                current: int | None = None
+                for _ev, el in SafeET.iterparse(io.BytesIO(data), events=("start",)):
+                    if el.tag == f"{{{CORE_NS}}}object":
+                        current = _int(el.get("id"))
+                    elif el.tag == f"{{{CORE_NS}}}triangle" and el.get("paint_color"):
+                        out.add(("/" + name, current))
+            except (DefusedXmlException, SafeET.ParseError) as exc:
+                raise ThreeMFError(f"{name} is not valid XML: {exc}") from exc
         return out
 
     def components(self) -> dict[int, list[dict[str, Any]]]:
         """Top-level object id -> [{path, objectid}] from 3D/3dmodel.model."""
-        root = SafeET.fromstring(self.read(MODEL_PATH))
+        root = _parse_xml(self.read(MODEL_PATH), MODEL_PATH)
         res: dict[int, list[dict[str, Any]]] = {}
         for obj in root.iter(f"{{{CORE_NS}}}object"):
             oid = _int(obj.get("id"))
@@ -207,7 +224,7 @@ class Project3MF:
 
 
 def parse_application(model_xml: bytes) -> str | None:
-    root = SafeET.fromstring(model_xml)
+    root = _parse_xml(model_xml, MODEL_PATH)
     for md in root.findall(f"{{{CORE_NS}}}metadata"):
         if md.get("name") == "Application":
             return (md.text or "").strip() or None
@@ -277,7 +294,7 @@ def parse_model_settings(root) -> dict[str, Any]:
 
 
 def parse_slice_info(xml: bytes) -> dict[str, Any]:
-    root = SafeET.fromstring(xml)
+    root = _parse_xml(xml, SLICE_INFO)
     header = {h.get("key"): h.get("value") for h in root.iter("header_item")}
     plates = []
     for plate in root.findall("plate"):
