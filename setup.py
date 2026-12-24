@@ -5,7 +5,7 @@ with open("cli_anything/bambustudio/README.md", encoding="utf-8") as f:
 
 setup(
     name="cli-anything-bambustudio",
-    version="1.0.0",
+    version="1.0.1",
     description="CLI harness for Bambu Studio - slice project 3MFs with the real slicer and verify colour assignment",
     long_description=long_description,
     long_description_content_type="text/markdown",
