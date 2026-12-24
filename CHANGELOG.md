@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## [1.0.1] — 2026-12-24
 
 - XML inside 3MF archives is now parsed with `defusedxml` instead of
   `xml.etree.ElementTree`, so a 3MF containing a DOCTYPE entity declaration (XXE / billion laughs)
