@@ -11,19 +11,25 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import zipfile
 
 import pytest
 
 from cli_anything.bambustudio.core import doctor as doctor_mod
 from cli_anything.bambustudio.core import fixture as fixture_mod
+from cli_anything.bambustudio.core import gcode as gcode_mod
 from cli_anything.bambustudio.core import inspect as inspect_mod
+from cli_anything.bambustudio.core import presets as presets_mod
 from cli_anything.bambustudio.core import preview as preview_mod
 from cli_anything.bambustudio.core import project as project_mod
 from cli_anything.bambustudio.core import slicer
+from cli_anything.bambustudio.core.retarget import retarget
 from cli_anything.bambustudio.core.threemf import Project3MF
+from cli_anything.bambustudio.tests.conftest import slices_running
 from cli_anything.bambustudio.utils import bambustudio_backend as backend
 
 pytestmark = pytest.mark.integration
@@ -163,6 +169,96 @@ class TestWorkflow:
             assert open(t["path"], "rb").read(8) == PNG
             print(f"\n  thumbnail: {t['path']} ({t['bytes']:,} bytes)")
         assert inspect_mod.inspect_3mf(sliced)["verification"]["ok"]
+
+
+def _bad_lists(path: str) -> str:
+    """inherits_group one entry short: 02.09 answers with an "Out of Memory" window."""
+    proj = Project3MF(fixture_mod.build_multicolour_3mf(path, (1, 2)))
+    s = proj.project_settings()
+    s["inherits_group"] = [""] * (len(s["filament_colour"]) + 1)
+    proj.set_project_settings(s)
+    proj.save()
+    return path
+
+
+class TestStoppedRuns:
+    """The slicer window that used to hang a headless slice until its timeout."""
+
+    def test_window_is_reported_and_only_this_run_stopped(self, exe209, tmp_path):
+        src = _bad_lists(str(tmp_path / "bad.3mf"))
+        with pytest.raises(slicer.SliceError, match="cannot slice this project.*inherits_group"):
+            slicer.slice_project(src, exe=exe209)
+        start = time.monotonic()
+        with pytest.raises(slicer.SliceError, match="Out of Memory") as e:
+            slicer.slice_project(src, exe=exe209, timeout=120, ignore_lint=True)
+        took = time.monotonic() - start
+        info = e.value.report["stopped"]
+        assert info["kind"] == "dialog" and len(info["stopped_pids"]) == 1
+        assert "inherits_group" in str(e.value) and took < 60
+        assert slices_running(os.path.basename(e.value.report["run_dir"])) == []
+        print(f"\n  stopped after {took:.1f}s: {info}")
+
+    def test_killed_command_leaves_no_slicer_behind(self, exe209, tmp_path):
+        src = _bad_lists(str(tmp_path / "killme.3mf"))
+        p = subprocess.Popen(
+            [*_resolve_cli("cli-anything-bambustudio"), "--exe", exe209, "slice", src,
+             "--ignore-lint"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        try:
+            until = time.monotonic() + 30
+            while not slices_running("-killme"):
+                assert p.poll() is None and time.monotonic() < until
+        finally:
+            p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=60) != 0
+        assert slices_running("-killme") == []
+
+
+class TestRetargetReal:
+    def test_retarget_slice_and_check_gcode(self, exe209, tmp_path):
+        """Two PETG-like slots -> three slots of PLA Matte at bed 45, checked in the G-code."""
+        src = fixture_mod.build_multicolour_3mf(str(tmp_path / "r.3mf"), (1, 2))
+        library = presets_mod.PresetLibrary(presets_mod.profiles_dir(exe209))
+        proj = Project3MF(src)
+        n = len(proj.project_settings()["filament_colour"])
+        rep = retarget(
+            proj, library, preset="Bambu PLA Matte @BBL X1C",
+            add=[("#112233", "Bambu PETG Basic @BBL X1C")], bed=45, overrides={"wall_loops": "4"},
+        )  # fmt: skip
+        proj.save()
+        assert rep["lint"] == [] and len(rep["slots"]) == n + 1
+        out = slicer.slice_project(src, out_dir=str(tmp_path / "out"), exe=exe209)
+        assert out["ok"], out["verification"]
+        s = gcode_mod.summary(out["outputs"]["sliced_3mf"])
+        want = {"bed": "45", "type": "PLA", "walls": "4", "nozzle": "220"}
+        checks = gcode_mod.check_expected(s, want)
+        assert all(c["ok"] for c in checks), checks
+        assert s["slot_count"] == n + 1
+        print(f"\n  {s['time']} {s['weight_g']} g commanded {s['commanded']}")
+
+    def test_incomplete_self_index_really_uses_slot_1(self, exe209, tmp_path):
+        """The reason for the FILAMENT_INDEX_INCOMPLETE lint: slot 2 prints at slot 1's heat."""
+        seen = {}
+        for name in ("bad", "no-variants", "good"):
+            proj = Project3MF(
+                fixture_mod.build_multicolour_3mf(str(tmp_path / f"{name}.3mf"), (1, 2))
+            )
+            s = proj.project_settings()
+            n = len(s["filament_colour"])
+            s["filament_self_index"] = ["1"] if name == "bad" else [str(i + 1) for i in range(n)]
+            if name != "no-variants":
+                s["filament_extruder_variant"] = ["Direct Drive Standard"] * n
+            s["nozzle_temperature"] = [str(211 + i) for i in range(n)]
+            s["nozzle_temperature_initial_layer"] = list(s["nozzle_temperature"])
+            proj.set_project_settings(s)
+            proj.save()
+            codes = {f["code"] for f in project_mod.info(proj)["lint"]}
+            assert ("FILAMENT_INDEX_INCOMPLETE" in codes) is (name != "good")
+            out = slicer.slice_project(proj.path, out_dir=str(tmp_path / name), exe=exe209)
+            seen[name] = gcode_mod.summary(out["outputs"]["sliced_3mf"])["commanded"]["nozzle"]
+        assert 212 not in seen["bad"] and 212 not in seen["no-variants"], seen
+        assert {211, 212} <= set(seen["good"]), seen
 
 
 class TestPreview:

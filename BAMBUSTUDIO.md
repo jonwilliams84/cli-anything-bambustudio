@@ -130,7 +130,7 @@ on the staged copy only. Verified: `cat.3mf` on 02.09.02.62 then gives filaments
   (sliced exports), `exe` / `doctor` (version selection, regression probe), `preview`
   (`preview-bundle/v1`), `config`.
 * **Output:** human-readable by default; `--json` everywhere; distinct exit codes (3 means
-  colour collapse).
+  colour collapse, 6 a failed printer check).
 
 ## Verification design
 
@@ -146,10 +146,77 @@ lower bound.
 globals at 0 and the trigger has globals at 1. Verdicts: `ok` (02.07/02.08),
 `global-feature-override` (02.09+), `broken` (the control collapses too), `error`.
 
+## Per-filament lists: what a wrong length does
+
+Measured on 2026-12-26 with real slices of a 4-slot project, one list wrong at a time
+(n = slots, k = nozzles). `core/filament_layout.py` holds the rules.
+
+| List | Right length | Wrong length on 02.09.02.62 |
+|------|--------------|-----------------------------|
+| `inherits_group` | n + 2 | modal "Bambu Studio - Out of Memory" window; hangs (02.07: exit 5, no `result.json`) |
+| `filament_settings_id` | n | too short: the same window; too long: slices |
+| `flush_volumes_matrix` | n² × k | exit 156, `return_code` -100 `CLI_SLICING_ERROR`, on 02.07 too. Not the window |
+| `filament_colour` | n (it defines n) | -100 when it differs from the rest |
+| `nozzle_temperature`, `filament_type`, `filament_diameter`, `filament_ids`, `flush_volumes_vector` | n (vector 2n) | "Success."; missing slots silently use entry 0 |
+| `different_settings_to_system` | n + 2 | slices |
+| `filament_self_index` with `filament_extruder_variant` | one entry per slot and nozzle variant | "Success.", but **every slot not found there prints with slot 1's values**, nozzle temperature included |
+
+The last row is the dangerous one. The slicer finds a slot's position in the variant lists
+(temperatures, flow, retraction, ...) through *both* `filament_self_index` and
+`filament_extruder_variant`. A project with temperatures 211/212/213/214 and either list at
+length 1 is printed at 211 throughout. Hand-made projects often have this.
+
+Padding a 3-slot project to 4 by hand breaks several of these at once. The window then comes from
+`inherits_group` / `filament_settings_id`; the 9-value matrix alone gives -100.
+
+## Presets
+
+`core/presets.py` reads `resources/profiles` next to the exe. Order of resolution, checked
+against `Preset.cpp`: the `inherits` chain, then each `include` file (values equal to the engine
+default are skipped), then the preset's own keys. `core/retarget.py` unpacks every per-filament
+list into one record per slot, changes the records, and writes all lists back, so lengths cannot
+drift apart. Changed keys are listed in `different_settings_to_system`, as the GUI does.
+
+## Watching a run
+
+`bambu-studio.exe` is a GUI program: a modal window blocks the headless run and nothing reaches
+stdout. `data/watch_run.ps1` only reads: it finds the process whose command line holds `--slice`
+and this run's unique directory name, and reports CPU time, window title and window text each
+second. A normal headless slice never has a window title. `run_watched` stops the run after two
+readings with a title, after `stall_seconds` without CPU time, or at the timeout, by Windows pid.
+Killing the WSL side alone leaves the `.exe` running, so SIGINT, SIGTERM and SIGHUP also stop it.
+
+## Printer side
+
+* **State and start:** Home Assistant, `bambu_lab` integration. One template reads the sensors;
+  tray RFID ids, camera tokens, the serial number and the address are never printed.
+  `bambu_lab.print_project_file` starts a plate: `ams_mapping` is comma-separated text with one
+  entry per project slot, value (AMS - 1) * 4 + slot - 1, or -1 for unused slots.
+* **Upload:** implicit FTPS on port 990, user `bblp`, access code as password, data connections
+  reuse the TLS session. The size is read back afterwards.
+
+## Gap report (2026-12-26)
+
+Closed in 1.1.0: hangs on a slicer window; wrong list lengths; no change of filament preset or
+slot count; no check of the final G-code; no printer side; no picture of all plates.
+
+Open:
+
+* MMU paint is not decoded, so painted slots cannot be removed or renumbered.
+* User presets from AppData are not read, only the installed system profiles.
+* Purge volumes for new colours are not estimated the way the GUI does it.
+* `slice` does not wait for, or warn about, another slice already running on the PC.
+* A native Linux Bambu Studio has only the timeout: no window or stall detection.
+* Printer: no AMS HT, external spool or two-nozzle mapping; no pause, resume or stop; no
+  monitoring until the print ends.
+* `project set-setting`, `set-filament` and the other edits leave old G-code in a sliced file; only
+  `retarget` drops it.
+* `retarget` leaves the `filament_dev_ams_drying_*` lists as they are.
+* No check that parts stay clear of the purge area at the front of the bed.
+
 ## Not implemented / limits
 
 * MMU paint (`paint_color`) is detected but not decoded into filament ids.
 * There are no mesh operations (add, scale or arrange objects). The CLI's own `--arrange`,
   `--orient` and `--scale` can be passed with `--arg`, but they are untested here.
-* Adding or removing filament slots is not supported; only existing slots are edited.
 * The `--load-settings` / `--load-filaments` pass-through is not wrapped in typed options.

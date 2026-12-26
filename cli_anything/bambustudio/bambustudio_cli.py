@@ -7,7 +7,8 @@ Bambu Studio exits "Success." even when it has collapsed a multi-colour project
 onto one filament; this harness fails loudly instead.
 
 Exit codes: 0 ok · 1 error · 2 usage · 3 COLOUR COLLAPSE · 4 slicer error
-(non-zero result.json return_code) · 5 lint errors / probe found a regression.
+(non-zero result.json return_code, or the run was stopped) · 5 lint errors, a probe
+regression, or a G-code value that is not the --expect one · 6 the printer check failed.
 """
 
 from __future__ import annotations
@@ -24,9 +25,14 @@ from cli_anything.bambustudio import __version__
 from cli_anything.bambustudio.core import config as config_mod
 from cli_anything.bambustudio.core import doctor as doctor_mod
 from cli_anything.bambustudio.core import fixture as fixture_mod
+from cli_anything.bambustudio.core import gcode as gcode_mod
 from cli_anything.bambustudio.core import inspect as inspect_mod
+from cli_anything.bambustudio.core import presets as presets_mod
 from cli_anything.bambustudio.core import preview as preview_mod
+from cli_anything.bambustudio.core import printer as printer_mod
 from cli_anything.bambustudio.core import project as project_mod
+from cli_anything.bambustudio.core import retarget as retarget_mod
+from cli_anything.bambustudio.core import sheet as sheet_mod
 from cli_anything.bambustudio.core import slicer
 from cli_anything.bambustudio.core import verify as verify_mod
 from cli_anything.bambustudio.core.session import Session
@@ -35,7 +41,7 @@ from cli_anything.bambustudio.utils import bambustudio_backend as backend
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
-EXIT_ERROR, EXIT_COLLAPSE, EXIT_SLICER, EXIT_LINT = 1, 3, 4, 5
+EXIT_ERROR, EXIT_COLLAPSE, EXIT_SLICER, EXIT_LINT, EXIT_PRINTER = 1, 3, 4, 5, 6
 
 
 class HarnessExit(click.ClickException):
@@ -382,6 +388,148 @@ def project_make_test(ctx, output, filaments, global_feature):
     )
 
 
+def _library(ctx: click.Context, profiles_dir: str | None) -> presets_mod.PresetLibrary:
+    if not profiles_dir:
+        exe = backend.resolve_exe(
+            _root(ctx).get("exe"), _root(ctx).get("bs_version"), config_mod.load()
+        )["path"]
+        profiles_dir = presets_mod.profiles_dir(exe)
+    return presets_mod.PresetLibrary(profiles_dir)
+
+
+def _pairs(values: tuple[str, ...], option: str) -> dict[str, str]:
+    out = {}
+    for v in values:
+        key, sep, val = v.partition("=")
+        if not sep or not key.strip():
+            raise click.UsageError(f"{option} takes KEY=VALUE, got {v!r}")
+        out[key.strip()] = val.strip()
+    return out
+
+
+def _slot_pairs(values: tuple[str, ...], option: str) -> dict[int, str]:
+    try:
+        return {int(k): v for k, v in _pairs(values, option).items()}
+    except ValueError as exc:
+        raise click.UsageError(f"{option} takes SLOT=VALUE with a slot number") from exc
+
+
+_profiles_opt = click.option(
+    "--profiles-dir", default=None, help="Profiles to read (default: next to the active exe)."
+)
+
+
+@project.command("retarget")
+@click.argument("file")
+@click.option(
+    "--preset", default=None, help="Filament preset for every slot (see `filament list`)."
+)
+@click.option("--slot", "slots", multiple=True, metavar="N=PRESET", help="Preset for one slot.")
+@click.option("--colour", "--color", "colours", multiple=True, metavar="N=#RRGGBB")
+@click.option(
+    "--add",
+    "add",
+    multiple=True,
+    metavar="#RRGGBB[=PRESET]",
+    help="Add a slot (default: --preset).",
+)
+@click.option("--remove", type=int, multiple=True, metavar="N", help="Remove a slot.")
+@click.option(
+    "--reassign", multiple=True, metavar="N=M", help="Move the parts of removed slot N to slot M."
+)
+@click.option("--bed", type=float, default=None, help="Bed temperature, both layers' settings.")
+@click.option("--nozzle", type=float, default=None, help="Nozzle temperature, both settings.")
+@click.option("--bed-type", type=click.Choice(list(retarget_mod.BED_KEYS)), default=None)
+@click.option(
+    "--set",
+    "sets",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="Any other setting, e.g. wall_loops=4.",
+)
+@click.option("--flush-volume", type=float, default=None, help="Purge volume (mm3) of new pairs.")
+@click.option(
+    "--allow-incompatible", is_flag=True, help="Allow a preset not listed for the printer."
+)
+@_profiles_opt
+@click.option("-o", "--output", default=None, help="Write to this file instead of in place.")
+@click.pass_context
+@_guard
+def project_retarget(
+    ctx, file, preset, slots, colours, add, remove, reassign, bed, nozzle, bed_type, sets,
+    flush_volume, allow_incompatible, profiles_dir, output,
+):  # fmt: skip
+    """Swap the whole filament preset, add or remove slots, and override values.
+
+    Slot numbers are the ones before the change. Old G-code in the file is dropped, because
+    it was made for the old filament: slice again afterwards.
+    """
+    path = _project_path(ctx, file)
+    slot_presets = _slot_pairs(slots, "--slot")
+    colour_map = _slot_pairs(colours, "--colour")
+    moves = {k: int(v) for k, v in _slot_pairs(reassign, "--reassign").items() if v.isdigit()}
+    if len(moves) != len(reassign):
+        raise click.UsageError("--reassign takes N=M with two slot numbers")
+    new = [(c.strip(), p.strip() or None) for c, _, p in (a.partition("=") for a in add)]
+    needs_library = preset or slot_presets or new
+    library = _library(ctx, profiles_dir) if needs_library else None
+    res = _mutate(
+        ctx,
+        path,
+        output,
+        lambda p: retarget_mod.retarget(
+            p, library, preset, slot_presets, colour_map, new, list(remove), moves, bed, nozzle,
+            bed_type, _pairs(sets, "--set"), flush_volume, allow_incompatible,
+        ),
+    )  # fmt: skip
+    lines = [f"{res['slots_before']} -> {len(res['slots'])} slot(s), saved {res['saved']}"]
+    for s in res["slots"]:
+        beds = ", ".join(f"{t} {v} C" for t, v in s["bed"].items())
+        was = f" (was {s['was']})" if s["was"] not in (None, s["slot"]) else ""
+        lines.append(
+            f"  {s['slot']}{was}: {s['preset']} {s['type']} {s['colour']}  nozzle {s['nozzle']} C, bed {beds}"
+            + (f"  [changed: {', '.join(s['overridden'])}]" if s["overridden"] else "")
+        )
+    lines += [f"moved: {r}" for r in res["renumbered"]]
+    if res["dropped_sliced_data"]:
+        lines.append("dropped the old G-code and slice results: slice again")
+    lines += [f"warning: {w}" for w in res["warnings"]]
+    lines += [f"[{f['severity'].upper()}] {f['code']}: {f['message']}" for f in res["lint"]]
+    _emit(ctx, res, "\n".join(lines))
+
+
+# ── filament presets ──────────────────────────────────────────────────────
+
+
+@cli.group()
+def filament():
+    """Filament presets of the installed Bambu Studio (names for `project retarget`)."""
+
+
+@filament.command("list")
+@click.argument("query", nargs=-1)
+@_profiles_opt
+@click.pass_context
+@_guard
+def filament_list(ctx, query, profiles_dir):
+    """Preset names containing every QUERY word, e.g. `filament list matte x1c`."""
+    data = _library(ctx, profiles_dir).names(" ".join(query))
+    _emit(ctx, data, "\n".join(p["name"] for p in data) or "no preset matches")
+
+
+@filament.command("show")
+@click.argument("name")
+@_profiles_opt
+@click.pass_context
+@_guard
+def filament_show(ctx, name, profiles_dir):
+    """One preset with its inheritance resolved."""
+    p = _library(ctx, profiles_dir).resolve(name)
+    lines = [f"{p['name']}  ({p['filament_id']})", "inherits: " + " > ".join(p["chain"][1:])]
+    lines += [f"{k} = {', '.join(v)}" for k, v in sorted(p["settings"].items()) if "gcode" not in k]
+    _emit(ctx, p, "\n".join(lines))
+
+
 # ── slice / verify ────────────────────────────────────────────────────────
 
 
@@ -442,6 +590,11 @@ def _slice_human(rep: dict[str, Any]) -> str:
     is_flag=True,
     help="Keep the staging run dir in the workdir after copying outputs.",
 )
+@click.option(
+    "--ignore-lint",
+    is_flag=True,
+    help="Slice even when a settings list has a length that is known to crash the slicer.",
+)
 @click.pass_context
 @_guard
 def slice_cmd(
@@ -456,8 +609,12 @@ def slice_cmd(
     extra,
     timeout,
     keep_run,
+    ignore_lint,
 ):
-    """Slice with the real Bambu Studio, then verify the colour assignment (exit 3 on collapse)."""
+    """Slice with the real Bambu Studio, then verify the colour assignment (exit 3 on collapse).
+
+    A run that opens a window, stalls or times out is stopped (exit 4) with the likely cause.
+    """
     path = _project_path(ctx, file)
     root = _root(ctx)
     try:
@@ -473,13 +630,16 @@ def slice_cmd(
             extra_args=list(extra),
             timeout=timeout,
             keep_run=keep_run,
+            ignore_lint=ignore_lint,
         )
     except slicer.SliceError as exc:
         _fail(ctx, str(exc), EXIT_SLICER, exc.report)
     _emit(ctx, rep, _slice_human(rep))
     if rep.get("return_code"):
         raise HarnessExit(
-            f"Bambu Studio failed: {rep.get('error_name')} {rep.get('error_string')}", EXIT_SLICER
+            f"Bambu Studio failed: {rep.get('error_name')} {rep.get('error_string')}"
+            + (f" Likely cause: {rep['likely_cause']}" if rep.get("likely_cause") else ""),
+            EXIT_SLICER,
         )
     if rep["verification"]["collapsed"]:
         msg = rep["verification"]["message"]
@@ -581,6 +741,71 @@ def inspect_gcode(ctx, file, plate, output):
     )
 
 
+@inspect.command("settings")
+@click.argument("file", required=False)
+@click.option("--plate", type=int, default=None, help="Needed when the file holds several plates.")
+@click.option(
+    "--expect",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="Fail (exit 5) unless the G-code has this value: bed, nozzle, nozzle-first-layer, type, "
+    "walls, infill, pattern, supports, tower, layer-height, top, bottom, brim, bed-type, or any "
+    "setting name.",
+)
+@click.pass_context
+@_guard
+def inspect_settings(ctx, file, plate, expect):
+    """What the final G-code will do: temperatures, bed, walls, infill, supports, time, weight."""
+    s = gcode_mod.summary(_project_path(ctx, file), plate)
+    checks = gcode_mod.check_expected(s, _pairs(expect, "--expect"))
+    s.pop("_config")
+    bad = [c for c in checks if not c["ok"]]
+    deg = lambda vals: ", ".join(f"{v:g}" for v in vals) or "none"  # noqa: E731
+    lines = [
+        f"plate {s['plate']}: {s['time']}  {s['weight_g']} g  {s['layers']} layers of {s['layer_height']} mm"
+        f"  ({s['printer_model']}, {s['nozzle_diameter']} mm nozzle)",
+        f"bed: {s['bed_type']}, commanded {deg(s['commanded']['bed'])} C",
+        f"nozzle: commanded {deg(s['commanded']['nozzle'])} C (purge and wipe steps included)",
+        f"walls {s['walls']}, top {s['top_layers']}, bottom {s['bottom_layers']}, infill "
+        f"{s['infill']} {s['infill_pattern']}",
+        f"supports {'on, ' + str(s['support_type']) if s['supports'] else 'off'}, brim {s['brim']}, "
+        f"prime tower {'on' if s['prime_tower'] else 'off'}, {s['print_sequence']}",
+    ]
+    for f in s["filaments"]:
+        lines.append(
+            f"  F{f['slot']} {f['type']} {f['colour']} {f['grams']} g  {f['preset']}: nozzle "
+            f"{f['nozzle_first_layer']}/{f['nozzle']} C, bed {f['bed_first_layer']}/{f['bed']} C "
+            "(first/other layers)"
+        )
+    lines += [f"warning: {w['msg']}" for w in s["warnings"]]
+    lines += [
+        f"{'OK ' if c['ok'] else 'BAD'} {c['key']}: asked {c['expected']}, G-code has "
+        + (
+            f"{', '.join(map(str, c['actual']['settings']))}, commanded {deg(c['actual']['commanded'])}"
+            if isinstance(c["actual"], dict)
+            else str(c["actual"])
+        )
+        for c in checks
+    ]
+    _emit(ctx, {**s, "ok": not bad, "expected": checks}, "\n".join(lines))
+    if bad:
+        raise HarnessExit(
+            "the G-code differs from what was asked: " + ", ".join(c["key"] for c in bad), EXIT_LINT
+        )
+
+
+@inspect.command("sheet")
+@click.argument("file", required=False)
+@click.option("-o", "--output", required=True, help="Picture to write (.png or .jpg).")
+@click.option("--columns", type=int, default=3)
+@click.pass_context
+@_guard
+def inspect_sheet(ctx, file, output, columns):
+    """One picture of all sliced plates with name, time and weight (needs Pillow)."""
+    res = sheet_mod.build(_project_path(ctx, file), output, columns)
+    _emit(ctx, res, f"{res['path']}: {len(res['plates'])} plate(s)")
+
+
 @inspect.command("result")
 @click.argument("result_json")
 @click.option("--project", "proj", default=None, help="Project 3MF to verify the result against.")
@@ -601,6 +826,203 @@ def inspect_result(ctx, result_json, proj):
     _emit(ctx, res, "\n".join(lines))
     if res.get("verification", {}).get("collapsed"):
         raise HarnessExit(res["verification"]["message"], EXIT_COLLAPSE)
+
+
+# ── printer ───────────────────────────────────────────────────────────────
+
+
+@cli.group()
+@click.option(
+    "--printer", "which", default=None, help="Printer name or device id in Home Assistant."
+)
+@click.pass_context
+def printer(ctx, which):
+    """The printer, through Home Assistant: status, check, upload, start."""
+    ctx.obj["printer"] = which
+
+
+def _guard_printer(fn):
+    """Refusals exit 6 and keep the full check in the JSON output."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except printer_mod.PrinterRefused as exc:
+            _fail(click.get_current_context(), str(exc), EXIT_PRINTER, exc.report)
+
+    return _guard(wrapper)
+
+
+def _spool_text(s: dict[str, Any]) -> str:
+    if s["empty"]:
+        return "empty"
+    left = f"{s['remaining_pct']}% left" if s["remaining_pct"] is not None else "amount unknown"
+    return f"{s['name']} ({s['type']}) {s['colour_name'] or ''} {s['colour']}  {left}"
+
+
+@printer.command("status")
+@click.pass_context
+@_guard_printer
+def printer_status(ctx):
+    """State, temperatures, and each AMS slot's type, colour and remaining amount. Read-only."""
+    st = printer_mod.public(printer_mod.status(_root(ctx).get("printer")))
+    c = lambda v: "?" if v is None else f"{v:g}"  # noqa: E731
+    lines = [
+        f"{st['name']} ({st['model']}): {st['state']}, stage {st['stage']}  "
+        + ("ready" if st["idle"] else "NOT ready: " + "; ".join(st["not_ready"])),
+        f"bed {c(st['bed']['now'])} C (target {c(st['bed']['target'])}), nozzle "
+        f"{c(st['nozzle']['now'])} C (target {c(st['nozzle']['target'])}), "
+        f"{c(st['nozzle']['size'])} mm {st['nozzle']['type']}",
+    ]
+    if st["task"]:
+        lines.append(f"job: {st['task']}  {c(st['progress_pct'])}%")
+    for unit in st["ams"]:
+        lines.append(f"AMS {unit['ams']}  humidity index {c(unit['humidity_index'])}")
+        lines += [f"  slot {s['slot']} (tray {s['tray']}): {_spool_text(s)}" for s in unit["slots"]]
+    if st["external_spool"]:
+        lines.append(f"external spool: {_spool_text(st['external_spool'])}")
+    lines += [f"note: {n}" for n in st["notes"]]
+    _emit(ctx, st, "\n".join(lines))
+
+
+def _check_lines(rep: dict[str, Any]) -> list[str]:
+    lines = [
+        f"{os.path.basename(rep['file'])} plate {rep['plate']}: {rep['time']}  {rep['weight_g']} g"
+    ]
+    for f in rep["filaments"]:
+        a = f["ams"]
+        lines.append(
+            f"  F{f['slot']} {f['type']} {f['colour']} {f['grams']} g -> "
+            + (f"AMS {a['ams']} slot {a['slot']} {a['name']} {a['colour']}" if a else "NO MATCH")
+        )
+    lines += [f"ams_mapping: {rep['ams_mapping']}"]
+    lines += [f"PROBLEM {p['code']}: {p['message']}" for p in rep["problems"]]
+    lines += [f"warning: {w}" for w in rep["warnings"]]
+    return lines
+
+
+_plate_flag = click.option(
+    "--plate", type=int, default=None, help="Needed when the file holds several plates."
+)
+_short_flag = click.option(
+    "--allow-short", is_flag=True, help="Accept a spool that holds less than the plate needs."
+)
+
+
+@printer.command("check")
+@click.argument("file", required=False)
+@_plate_flag
+@_short_flag
+@click.pass_context
+@_guard_printer
+def printer_check(ctx, file, plate, allow_short):
+    """Does the sliced FILE fit the loaded filament? Gives the ams_mapping (exit 6 if not)."""
+    st = printer_mod.status(_root(ctx).get("printer"))
+    rep = printer_mod.check(_project_path(ctx, file), plate, st, allow_short)
+    lines = _check_lines(rep)
+    if not rep["printer_idle"]:
+        lines.append("note: " + "; ".join(rep["not_ready"]))
+    lines.append("OK" if rep["ok"] else "NOT OK")
+    _emit(ctx, rep, "\n".join(lines))
+    if not rep["ok"]:
+        raise HarnessExit("; ".join(p["message"] for p in rep["problems"]), EXIT_PRINTER)
+
+
+def _transfer_options(fn):
+    for opt in reversed(
+        [
+            _plate_flag,
+            _short_flag,
+            click.option("--name", default=None, help="File name on the printer."),
+            click.option(
+                "--host", default=None, help="Printer address (default: config, then HA)."
+            ),
+            click.option(
+                "--access-code-file",
+                default=None,
+                help="File holding the access code (or use $BAMBU_ACCESS_CODE, or config).",
+            ),
+            click.option(
+                "--no-verify-tls",
+                is_flag=True,
+                help="Do not check the printer's certificate before sending the access code.",
+            ),
+            click.option("--confirm", is_flag=True, help="Required: really do it."),
+        ]
+    ):
+        fn = opt(fn)
+    return fn
+
+
+def _need_confirm(ctx, action: str, path: str, plate: int | None, allow_short: bool, start: bool):
+    """Without --confirm: run the same checks, say what would happen, change nothing."""
+    _st, rep = printer_mod.preflight(
+        path, plate, _root(ctx).get("printer"), allow_short, starting=start
+    )
+    if not _is_json(ctx):
+        click.echo("\n".join(_check_lines(rep)))
+    _fail(ctx, f"nothing was sent: {action} needs --confirm", 2, {"check": rep})
+
+
+@printer.command("upload")
+@click.argument("file")
+@_transfer_options
+@click.pass_context
+@_guard_printer
+def printer_upload(
+    ctx, file, plate, allow_short, name, host, access_code_file, no_verify_tls, confirm
+):
+    """Copy the sliced FILE to the printer over FTPS. Does not start it. Needs --confirm."""
+    path = _project_path(ctx, file)
+    if not confirm:
+        _need_confirm(ctx, "upload", path, plate, allow_short, False)
+    res = printer_mod.upload(
+        path, plate, name, _root(ctx).get("printer"), host, access_code_file,
+        not no_verify_tls, allow_short,
+    )  # fmt: skip
+    up = res["uploaded"]
+    human = [f"uploaded {up['remote']} ({up['bytes']:,} bytes)"]
+    human.append(
+        "size checked on the printer" if up["size_verified"] else "warning: size not confirmed"
+    )
+    _emit(ctx, res, "\n".join([*_check_lines(res["check"]), *human]))
+
+
+@printer.command("start")
+@click.argument("file")
+@_transfer_options
+@click.option("--bed-leveling/--no-bed-leveling", default=True)
+@click.option("--flow-cali/--no-flow-cali", default=True)
+@click.option("--vibration-cali/--no-vibration-cali", default=True)
+@click.option("--layer-inspect/--no-layer-inspect", default=True)
+@click.option("--timelapse/--no-timelapse", default=False)
+@click.option("--wait", type=float, default=60, help="Seconds to wait for the printer to begin.")
+@click.pass_context
+@_guard_printer
+def printer_start(
+    ctx, file, plate, allow_short, name, host, access_code_file, no_verify_tls, confirm, wait,
+    **options,
+):  # fmt: skip
+    """START printing FILE, which `printer upload` put on the printer. Needs --confirm."""
+    path = _project_path(ctx, file)
+    if not confirm:
+        _need_confirm(ctx, "start", path, plate, allow_short, True)
+    res = printer_mod.start(
+        path, plate, name, _root(ctx).get("printer"), host, access_code_file,
+        not no_verify_tls, allow_short, options, wait,
+    )  # fmt: skip
+    human = f"start sent for {res['remote']} plate {res['plate']}; printer state: {res['state']}"
+    _emit(
+        ctx,
+        res,
+        "\n".join(
+            [*_check_lines(res["check"]), human, *(f"warning: {w}" for w in res["warnings"])]
+        ),
+    )
+    if not res["ok"]:
+        raise HarnessExit("the printer did not begin", EXIT_PRINTER)
 
 
 # ── exe / doctor / config ─────────────────────────────────────────────────
@@ -726,7 +1148,7 @@ def doctor_cmd(ctx, do_probe, all_installs):
 
 @cli.group("config")
 def config_grp():
-    """Harness settings (exe, workdir, datadir, timeout)."""
+    """Harness settings (exe, workdir, datadir, timeouts, printer)."""
 
 
 @config_grp.command("show")
@@ -748,7 +1170,7 @@ def config_show(ctx):
 @click.pass_context
 @_guard
 def config_set(ctx, key, value):
-    """Set exe, workdir, datadir (isolated|appdata|PATH) or timeout."""
+    """Set a key that `config show` lists (exe, workdir, datadir, timeout, printer_...)."""
     cfg = config_mod.set_value(key, value)
     _emit(ctx, cfg, f"{key} = {cfg[key]!r}")
 
@@ -814,9 +1236,12 @@ REPL_HELP = {
     "open <file.3mf>": "Set the current project (FILE may then be omitted)",
     "project info|lint|plates|filaments": "Inspect the current project",
     "project set-filament|set-extruder|set-setting|fix-feature-filaments": "Edit (undoable)",
+    "project retarget --preset NAME [--bed N]": "Swap filament presets (undoable)",
+    "filament list|show": "Installed filament presets",
     "slice [--plate N] [-o DIR]": "Slice with the real Bambu Studio + verify colours",
     "verify <file> <sliced>": "Verify an existing slice",
-    "inspect info|thumbnails|gcode|result": "Read sliced exports",
+    "inspect info|settings|sheet|thumbnails|gcode|result": "Read sliced exports",
+    "printer status|check|upload|start": "The printer, through Home Assistant",
     "exe list|show|use|probe": "Choose / test the Bambu Studio version",
     "doctor [--probe]": "Environment + regression probe",
     "preview recipes|capture|latest": "Preview bundles",
@@ -832,8 +1257,9 @@ _FILE_COMMANDS = {
     for c in (
         "info", "lint", "filaments", "plates", "set-filament", "set-extruder",
         "get-setting", "set-setting", "fix-feature-filaments", "rename-plate",
+        "retarget",
     )
-} | {("slice",), ("inspect", "info"), ("inspect", "thumbnails"), ("inspect", "gcode"), ("preview", "capture")}  # fmt: skip
+} | {("inspect", "settings"), ("inspect", "sheet"), ("printer", "check"), ("slice",), ("inspect", "info"), ("inspect", "thumbnails"), ("inspect", "gcode"), ("preview", "capture")}  # fmt: skip
 
 
 def _inject_project(words: list[str], project: str | None) -> list[str]:

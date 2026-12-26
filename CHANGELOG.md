@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.0] — 2026-12-26
+
+- `slice` watches the Windows process. A window (such as "Bambu Studio - Out of Memory"), a run
+  that uses no CPU time (`stall_seconds`, default 90) or the timeout now ends the run with exit 4
+  and the likely cause. Only this run's own `bambu-studio.exe` is stopped, also when the command
+  itself gets Ctrl-C, SIGTERM or SIGHUP.
+- `project lint` checks every per-filament list: `FILAMENT_LIST_LENGTH` and
+  `FILAMENT_INDEX_INCOMPLETE` (Bambu Studio says "Success." but prints every slot with slot 1's
+  temperatures). `slice` refuses lists that are known to crash it, unless `--ignore-lint`.
+- New `project retarget`: swap filament presets from the installed profiles, add or remove slots,
+  override values. New `filament list` and `filament show`.
+- New `inspect settings` (what the final G-code does, with `--expect KEY=VALUE`) and
+  `inspect sheet` (one picture of all plates; adds Pillow as a dependency).
+- New `printer status`, `printer check`, `printer upload` and `printer start`, through Home
+  Assistant and FTPS. Upload and start need `--confirm`. Exit code 6 = printer check failed.
+- Pytest temp files stay under `~/.cache` when the tests are run from the repo root too.
+
 ## [1.0.1] — 2026-12-24
 
 - XML inside 3MF archives is now parsed with `defusedxml` instead of

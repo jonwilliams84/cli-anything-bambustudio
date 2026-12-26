@@ -14,18 +14,28 @@ Platform notes (all verified against 02.07.01.62 and 02.09.02.62 on WSL2):
   3mf files") even though the slice itself succeeded.
 * ``--datadir <dir>`` keeps the run away from the user's real AppData profile.
   It only exists from 02.08.01; older builds reject it, so it is not passed.
+* The pid WSL gives a launched ``.exe`` is that of the interop shim, not the Windows
+  process, and killing the shim leaves the ``.exe`` running. A run is therefore found (and
+  stopped) by its own Windows pid, looked up from the unique run directory on its command line.
+* The Windows build reports some fatal errors only in a modal window, after which a
+  headless run waits forever; ``run_watched`` looks for one.
 * The version is read from the PE ``VS_FIXEDFILEINFO`` of the exe itself.
 """
 
 from __future__ import annotations
 
+import contextlib
 import glob
+import json
 import os
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess  # nosec B404 - only runs argv lists, never a shell
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -367,14 +377,257 @@ def resolve_datadir(cfg: dict[str, Any], workdir: str, version: str | None = Non
 
 # ── invocation ──────────────────────────────────────────────────────────
 
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+WATCH_SCRIPT = Path(__file__).resolve().parent.parent / "data" / "watch_run.ps1"
+_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{8,}")
 
-def run(exe: str, args: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
-    """Run the real Bambu Studio with an argv list (never a shell)."""
+DIALOG_CAUSES = {
+    "out of memory": "Bambu Studio shows this when it reads past the end of a list in the project "
+    "settings (filament_settings_id or inherits_group of the wrong length), rarely for real memory "
+    "use; run `project lint` on the file",
+}
+
+
+class RunStopped(RuntimeError):
+    """The harness stopped a run that could not finish. ``info`` says why and what was stopped."""
+
+    def __init__(self, message: str, info: dict[str, Any]):
+        super().__init__(message)
+        self.info = info
+
+
+def _powershell() -> str | None:
+    if os.path.isfile(POWERSHELL):
+        return POWERSHELL
+    return shutil.which("powershell.exe")
+
+
+def _windows_cwd() -> str | None:
+    return "/mnt/c" if os.path.isdir("/mnt/c") else None
+
+
+def stop_windows_run(token: str, exe_name: str = "bambu-studio.exe") -> list[int]:
+    """Stop the Windows process whose command line carries this run's token; returns its pid.
+
+    Needs both ``--slice`` and the token, so neither a Bambu Studio window nor another
+    run's slice can match, even when the user has opened a file from the run directory.
+    """
+    ps = _powershell()
+    if not ps:
+        return []
+    if not _TOKEN_RE.fullmatch(token) or not re.fullmatch(r"[A-Za-z0-9._-]+", exe_name):
+        raise ValueError("bad run token")
+    script = (
+        f"Get-CimInstance Win32_Process -Filter \"Name='{exe_name}'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--slice') "
+        f"-and $_.CommandLine.Contains('{token}') }} | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }"
+    )
     try:
-        return subprocess.run(  # nosec B603 - argv list, no shell  # noqa: S603
-            [exe, *args], capture_output=True, text=True, timeout=timeout, check=False
+        out = subprocess.run(  # nosec B603 - argv list, no shell; token is validated  # noqa: S603
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            cwd=_windows_cwd(),
+            check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Bambu Studio did not finish within {timeout}s") from exc
-    except OSError as exc:
-        raise RuntimeError(f"failed to launch {exe}: {exc}") from exc
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(x) for x in out.stdout.split() if x.isdigit()]
+
+
+class _Watcher:
+    """Follows one Windows run through ``data/watch_run.ps1`` (read-only)."""
+
+    def __init__(self, token: str, exe_name: str, script_dir: str, max_seconds: int):
+        self.pid: int | None = None
+        self.last: dict[str, Any] = {}
+        self.dialog: dict[str, Any] = {}
+        self.title_ticks = 0
+        self.cpu = -1.0
+        self.cpu_changed = time.monotonic()
+        self.proc: subprocess.Popen | None = None
+        ps = _powershell()
+        if not ps:
+            return
+        script = os.path.join(script_dir, "watch_run.ps1")
+        try:
+            shutil.copyfile(WATCH_SCRIPT, script)
+            self.proc = subprocess.Popen(  # nosec B603 - argv list, no shell  # noqa: S603
+                [
+                    ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", to_windows_path(script), "-Token", token,
+                    "-ExeName", exe_name, "-MaxSeconds", str(max_seconds),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=_windows_cwd(),
+            )  # fmt: skip
+        except (OSError, RuntimeError):
+            return
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:  # type: ignore[union-attr]
+            with contextlib.suppress(ValueError, TypeError):
+                self.feed(json.loads(line))
+
+    def feed(self, event: dict[str, Any]) -> None:
+        if event.get("event") == "found":
+            self.pid = event.get("pid")
+            self.cpu_changed = time.monotonic()
+        if event.get("event") != "tick":
+            return
+        self.last = event
+        cpu = float(event.get("cpu") or 0)
+        if cpu - self.cpu > 0.02:
+            self.cpu, self.cpu_changed = cpu, time.monotonic()
+        title = event.get("title")
+        if title:
+            self.title_ticks += 1
+            self.dialog = {**self.dialog, **{k: v for k, v in event.items() if v}}
+        else:
+            self.title_ticks, self.dialog = 0, {}
+
+    def problem(self, stall_seconds: float) -> str | None:
+        """'dialog' or 'stall' once the run can no longer finish by itself."""
+        # A headless slice never shows a window; two ticks rule out a passing one.
+        if self.title_ticks >= 2:
+            return "dialog"
+        if self.last and stall_seconds and time.monotonic() - self.cpu_changed > stall_seconds:
+            return "stall"
+        return None
+
+    def close(self) -> None:
+        """The script ends by itself once its target is gone; do not wait for it."""
+        if self.proc and self.proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=3)
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
+
+@contextlib.contextmanager
+def _signals_as_exit():
+    """Turn SIGTERM/SIGHUP into SystemExit so a killed harness still stops its own run."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    old = {s: signal.signal(s, handler) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def run_watched(
+    exe: str,
+    args: list[str],
+    token: str,
+    script_dir: str,
+    timeout: float = 1800,
+    stall_seconds: float = 90,
+    poll: float = 0.2,
+) -> subprocess.CompletedProcess:
+    """Run Bambu Studio and stop it as soon as it can no longer finish.
+
+    ``token`` must be unique to this run and appear in ``args`` (the run directory name).
+    Raises :class:`RunStopped` for a modal window, a stall (no CPU time used for
+    ``stall_seconds``; 0 turns this off) or the timeout. Whatever ends this function early,
+    only this run's own process is stopped.
+    """
+    windows = needs_windows_paths(exe)
+    exe_name = os.path.basename(exe)
+    start = time.monotonic()
+    with _signals_as_exit():
+        try:
+            proc = subprocess.Popen(  # nosec B603 - argv list, no shell  # noqa: S603
+                [exe, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                errors="replace",
+            )
+        except OSError as exc:
+            raise RuntimeError(f"failed to launch {exe}: {exc}") from exc
+        watcher = None
+        stopped = False
+        output: list[Any] = ["", ""]
+        try:
+            pump = threading.Thread(
+                target=lambda: output.__setitem__(slice(None), proc.communicate()), daemon=True
+            )
+            pump.start()
+            if windows:
+                watcher = _Watcher(token, exe_name, script_dir, int(timeout) + 60)
+            kind = None
+            while pump.is_alive():
+                pump.join(poll)
+                if not pump.is_alive():
+                    break
+                kind = watcher.problem(stall_seconds) if watcher else None
+                if not kind and time.monotonic() - start > timeout:
+                    kind = "timeout"
+                if kind:
+                    break
+            if kind:
+                stopped = True
+                raise _stopped(
+                    kind, watcher, token, exe_name, windows, start, stall_seconds, timeout
+                )
+            return subprocess.CompletedProcess([exe, *args], proc.returncode, *output)
+        finally:
+            if proc.poll() is None:
+                if windows and not stopped:
+                    stop_windows_run(token, exe_name)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5 if windows else 0.1)
+                if proc.poll() is None:
+                    proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+            if watcher:
+                watcher.close()
+
+
+def _stopped(kind, watcher, token, exe_name, windows, start, stall_seconds, timeout) -> RunStopped:
+    stopped = stop_windows_run(token, exe_name) if windows else []
+    seen = watcher.dialog if watcher and kind == "dialog" else {}
+    title = seen.get("title")
+    if kind == "dialog":
+        msg = f"Bambu Studio opened a window a headless run cannot answer: {title!r}"
+        if seen.get("text"):
+            msg += f" ({seen['text']})"
+    elif kind == "stall":
+        msg = f"Bambu Studio stalled: no CPU time used for {stall_seconds:g}s and no result.json"
+    else:
+        msg = f"Bambu Studio did not finish within {timeout:g}s"
+    cause = next((c for t, c in DIALOG_CAUSES.items() if title and t in title.lower()), None)
+    if windows and not stopped:
+        msg += (
+            "; its Windows process could not be found to stop it, so check Task Manager for a "
+            f"{exe_name} started with --slice"
+        )
+    return RunStopped(
+        msg,
+        {
+            "kind": kind,
+            "window_title": title,
+            "window_text": seen.get("text"),
+            "likely_cause": cause,
+            "after_s": round(time.monotonic() - start, 1),
+            "stopped_pids": stopped,
+        },
+    )

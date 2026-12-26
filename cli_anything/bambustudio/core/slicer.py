@@ -75,6 +75,11 @@ def summarise_result(
     return plates
 
 
+def _lint_cause(lint: list[dict[str, Any]]) -> str | None:
+    bad = [f["message"] for f in lint if f["severity"] == "error" and "blocks_slicing" in f]
+    return "; ".join(bad) or None
+
+
 def slice_project(
     project_path: str,
     plate: int = 0,
@@ -87,6 +92,7 @@ def slice_project(
     extra_args: list[str] | None = None,
     timeout: int | None = None,
     keep_run: bool = False,
+    ignore_lint: bool = False,
 ) -> dict[str, Any]:
     if plate < 0:
         raise ValueError("--plate must be 0 (all) or a plate number")
@@ -102,10 +108,23 @@ def slice_project(
     if fix_feature_filaments:
         fix_report = project_mod.fix_feature_filaments(proj)
     pre = project_mod.info(proj)
+    blockers = [f["message"] for f in pre["lint"] if f.get("blocks_slicing")]
+    if blockers and not ignore_lint:
+        raise SliceError(
+            "not sliced: Bambu Studio cannot slice this project. " + "; ".join(blockers),
+            {
+                "ok": False,
+                "exe": exe_info,
+                "project": os.path.abspath(project_path),
+                "error_name": "LINT",
+                "lint": pre["lint"],
+            },
+        )
 
     stem = _safe_stem(project_path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    run_dir = os.path.join(workdir, "runs", f"{stamp}-{stem}")
+    token = f"{stamp}-{stem}"  # unique; on the command line it identifies this run's process
+    run_dir = os.path.join(workdir, "runs", token)
     in_dir = os.path.join(run_dir, "in")
     raw_out = os.path.join(run_dir, "out")
     os.makedirs(in_dir)
@@ -130,7 +149,6 @@ def slice_project(
     args += list(extra_args or [])
     args.append(backend.native_path(staged, exe_path))
 
-    proc = backend.run(exe_path, args, timeout=timeout)
     result_path = os.path.join(raw_out, "result.json")
     report: dict[str, Any] = {
         "ok": False,
@@ -138,18 +156,39 @@ def slice_project(
         "project": os.path.abspath(project_path),
         "plate": plate,
         "argv": [exe_path, *args],
-        "exit_code": proc.returncode,
+        "exit_code": None,
         "run_dir": run_dir,
         "datadir": datadir,
         "fixed_feature_filaments": fix_report,
         "lint": pre["lint"],
     }
+    why = _lint_cause(pre["lint"])
+    try:
+        proc = backend.run_watched(
+            exe_path,
+            args,
+            token=token,
+            script_dir=run_dir,
+            timeout=timeout,
+            stall_seconds=float(cfg.get("stall_seconds") or 0),
+        )
+    except backend.RunStopped as exc:
+        report["stopped"] = exc.info
+        report["error_string"] = str(exc)
+        cause = why or exc.info["likely_cause"]
+        raise SliceError(f"{exc}" + (f". Likely cause: {cause}" if cause else ""), report) from exc
+    report["exit_code"] = proc.returncode
     if not os.path.isfile(result_path):
         report["error_string"] = "Bambu Studio wrote no result.json"
         report["stderr"] = (proc.stderr or "")[-2000:]
         raise SliceError(
             f"Bambu Studio ({exe_info.get('version')}) exited {proc.returncode} without result.json "
-            f"in {raw_out}; check the exe and that the workdir is writable from Windows",
+            f"in {raw_out}; "
+            + (
+                f"likely cause: {why}"
+                if why
+                else "check the exe and that the workdir is writable from Windows"
+            ),
             report,
         )
     with open(result_path, encoding="utf-8") as fh:
@@ -160,6 +199,7 @@ def slice_project(
             "return_code": rc,
             "error_name": backend.CLI_ERRORS.get(rc, "UNKNOWN"),
             "error_string": result.get("error_string"),
+            "likely_cause": why if rc else None,
             "plates": summarise_result(result, pre["filaments"]),
         }
     )
