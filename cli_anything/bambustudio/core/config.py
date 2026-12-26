@@ -15,13 +15,28 @@ datadir   ``isolated`` (default): pass ``--datadir <workdir>/datadir`` so the
           slicer never reads or writes the user's real AppData profile.
           ``appdata``: let Bambu Studio use its normal profile directory.
           Any other value is used as an explicit datadir path.
-timeout   Seconds before a slice is killed (default 1800).
+timeout   Seconds before a slice is stopped (default 1800).
+stall_seconds  Stop a slice that uses no CPU time for this long (default 90, 0 = never).
+
+Printer (all optional; nothing about a printer or a house belongs in the code)
+------------------------------------------------------------------------------
+ha_cli           Home Assistant CLI to run (default ``cli-anything-homeassistant``; it
+                 holds the server URL and token).
+printer          Which printer, when Home Assistant knows several: device name or id.
+printer_host     Address for FTPS. Empty = the one Home Assistant reports.
+printer_remote_dir  Directory on the printer for uploads (default: its root).
+printer_ca_file  CA certificates that sign the printer's TLS certificate. Empty = the
+                 ``printer.cer`` that ships with Bambu Studio.
+printer_access_code_file     Path of a file holding the access code.
+printer_access_code_command  Command that prints the access code (for a password store).
+                 Only the path or command is stored, never the code itself.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +45,17 @@ DEFAULTS: dict[str, Any] = {
     "workdir": "",
     "datadir": "isolated",
     "timeout": 1800,
+    "stall_seconds": 90,
+    "ha_cli": "",
+    "printer": "",
+    "printer_host": "",
+    "printer_remote_dir": "",
+    "printer_ca_file": "",
+    "printer_access_code_file": "",
+    "printer_access_code_command": "",
 }
+
+_INT_KEYS = ("timeout", "stall_seconds")
 
 KNOWN_KEYS = tuple(DEFAULTS)
 
@@ -93,14 +118,17 @@ def set_value(key: str, value: str) -> dict[str, Any]:
     if key not in DEFAULTS:
         raise KeyError(f"unknown config key {key!r}; known: {', '.join(KNOWN_KEYS)}")
     cfg = load()
-    if key == "timeout":
+    if key in _INT_KEYS:
         try:
             cfg[key] = int(value)
         except ValueError as exc:
-            raise ValueError(
-                f"timeout must be an integer number of seconds, got {value!r}"
-            ) from exc
+            raise ValueError(f"{key} must be an integer number of seconds, got {value!r}") from exc
     else:
+        if key == "printer_access_code_command" and re.match(r"\s*(\S*/)?(echo|printf)\b", value):
+            raise ValueError(
+                "that would store the access code itself in the config; give a command that reads "
+                "it from a password store, or use printer_access_code_file"
+            )
         cfg[key] = value
     save(cfg)
     return cfg

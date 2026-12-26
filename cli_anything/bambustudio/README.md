@@ -71,19 +71,24 @@ profile directory is used.
 | Group | Commands |
 |-------|----------|
 | `project` | `info`, `lint`, `plates`, `filaments`, `set-filament SLOT --colour/--type/--preset`, `set-extruder OBJ N [--part ID]`, `get-setting`, `set-setting KEY VALUE [--index] [--create]`, `fix-feature-filaments`, `rename-plate`, `make-test` |
-| `slice` | `slice FILE [--plate N\|all] [-o DIR] [--fix-feature-filaments] [--allow-collapse] [--arg RAW]...` |
+| `project retarget` | `--preset NAME`, `--slot N=PRESET`, `--colour N=#HEX`, `--add '#HEX[=PRESET]'`, `--remove N`, `--reassign N=M`, `--bed C`, `--nozzle C`, `--bed-type NAME`, `--set KEY=VALUE`, `--flush-volume MM3` |
+| `filament` | `list [WORDS]`, `show NAME` (presets of the installed Bambu Studio, inheritance resolved) |
+| `slice` | `slice FILE [--plate N\|all] [-o DIR] [--fix-feature-filaments] [--allow-collapse] [--ignore-lint] [--arg RAW]...` |
 | `verify` | `verify FILE SLICED` (SLICED is a `.gcode.3mf` or a `result.json`) |
-| `inspect` | `info`, `thumbnails -o DIR [--plate N] [--kind plate\|small\|no_light\|top\|pick]`, `gcode --plate N -o FILE`, `result RESULT.json [--project FILE]` |
+| `inspect` | `info`, `thumbnails -o DIR [--plate N] [--kind plate\|small\|no_light\|top\|pick]`, `gcode --plate N -o FILE`, `result RESULT.json [--project FILE]`, `settings FILE [--plate N] [--expect KEY=VALUE]...`, `sheet FILE -o OUT.png` |
+| `printer` | `status`, `check FILE`, `upload FILE --confirm`, `start FILE --confirm` (see [Printer](#printer)) |
 | `exe` | `list`, `show`, `use PATH\|VERSION`, `probe` |
 | `doctor` | environment checks; `--probe [--all-installs]` |
 | `preview` | `recipes`, `capture FILE [--recipe plates\|quick]`, `latest` |
-| `config` | `show`, `set exe\|workdir\|datadir\|timeout VALUE` |
+| `config` | `show`, `set KEY VALUE` (`exe`, `workdir`, `datadir`, `timeout`, `stall_seconds`, `ha_cli`, `printer`, `printer_...`) |
 | `repl` | interactive mode (the default with no command); `open FILE`, `undo`, `redo`, `status` |
 
 Every command takes `--json`. Mutations write in place, or to `-o OUT`.
 
 **Exit codes:** 0 ok · 1 error · 2 usage · **3 colour collapse** · 4 slicer error
-(non-zero `result.json` `return_code`) · 5 lint errors or the probe found a regression.
+(non-zero `result.json` `return_code`, or the run was stopped) · 5 lint errors, a probe
+regression, or a G-code value that is not the `--expect` one · 6 the printer check failed or the
+printer refused.
 
 ## Examples
 
@@ -100,6 +105,67 @@ cli-anything-bambustudio verify cat.3mf out/cat.gcode.3mf
 `slice` reports, for each plate, the time, grams, filament changes, the filaments used
 with their colours, and any warnings. It then prints `OK:` or `FAIL: COLOUR COLLAPSE`.
 
+## Print with the filament that is loaded
+
+```bash
+cli-anything-bambustudio filament list matte x1c                  # find the preset name
+cli-anything-bambustudio project retarget frame.3mf --preset "Bambu PLA Matte @BBL X1C" --bed 45 -o pla.3mf
+cli-anything-bambustudio slice pla.3mf --plate 1 -o out/
+cli-anything-bambustudio inspect settings out/pla.gcode.3mf --expect bed=45 --expect type=PLA --expect nozzle=220
+```
+
+* `retarget` replaces the **whole** preset, not only the temperatures. It writes every
+  per-filament list and the purge matrix with the right length, keeps the slots you do not name,
+  and lists your changes the way Bambu Studio does. It drops old G-code from the file, because
+  that was made for the old filament. Slot numbers are the ones before the change.
+* Removing a slot that parts use needs `--reassign N=M`. Slots used by MMU paint cannot be removed.
+* Purge volumes of new slot pairs are copied from the largest existing one, or set with
+  `--flush-volume`. Bambu Studio's own colour-based estimate is not computed.
+* `inspect settings` reads the final G-code: the settings block and the temperatures that are
+  really commanded. `--expect bed=45` checks both.
+
+## When Bambu Studio cannot finish
+
+Wrong list lengths in a project make Bambu Studio 02.09 open a "Bambu Studio - Out of Memory"
+window, which a headless run can never answer. `slice` now refuses such a file with the name of
+the list. If a window opens anyway, or the process stops using CPU time, the run is stopped within
+seconds (stall: `stall_seconds`), with exit 4 and the window's title and text. The harness finds
+the Windows process by the unique run directory on its command line together with `--slice`, so it
+never touches a Bambu Studio window or somebody else's slice. A SIGKILL of the harness itself
+cannot be caught; the `.exe` then keeps running.
+
+## Printer
+
+State and the start command go through Home Assistant (integration `bambu_lab`, reached with
+`cli-anything-homeassistant`, which holds the server URL and
+token). Files go straight to the printer over FTPS.
+
+```bash
+cli-anything-bambustudio printer status
+cli-anything-bambustudio printer check out/pla.gcode.3mf          # exit 6 if it does not fit
+cli-anything-bambustudio printer upload out/pla.gcode.3mf --confirm
+cli-anything-bambustudio printer start out/pla.gcode.3mf --confirm
+```
+
+* `check` gives each filament an AMS slot of the same type, preferring enough filament, then the
+  same Bambu filament, then the nearest colour, and prints the `ams_mapping`. Problems: no slot of
+  that type, too little left (`--allow-short` accepts it), another printer model or nozzle size.
+  Another colour, or an unknown amount, is a warning.
+* `upload` and `start` run the same check and also refuse when the printer is not idle. Without
+  `--confirm` they show the plan, change nothing and exit 2. `upload` never starts a print.
+  `start` compares the size of the printer's copy with your file, sends the command, then waits
+  until the printer reports that it began (`--wait`).
+* **Access code:** taken from the first of `--access-code-file PATH`, `$BAMBU_ACCESS_CODE`,
+  `config set printer_access_code_file PATH`, `config set printer_access_code_command 'COMMAND'`
+  (any command that prints the code, such as a password store's). It is never printed, logged or
+  stored, and there is no option to type it on the command line. A file that other users can read
+  is refused.
+* **TLS:** the printer's certificate is checked against the CA file that ships with Bambu Studio
+  (or `printer_ca_file`) and its name against the serial number in Home Assistant, before the code
+  is sent. `--no-verify-tls` turns this off. The check has only been tested against a fake
+  server; see `tests/TEST.md`.
+* Not supported: AMS HT, the external spool, printers with two nozzles.
+
 ## Preview
 
 * **Producer:** `cli-anything-bambustudio preview capture model.3mf --recipe plates`
@@ -114,6 +180,8 @@ with their colours, and any warnings. It then prints `OK:` or `FAIL: COLOUR COLL
   `partial`, with the collapse message in `warnings`.
 
 ## Tests
+
+Tests never reach a real printer: Home Assistant and the FTPS server are fakes (`tests/fakes.py`).
 
 ```bash
 cd <repo>

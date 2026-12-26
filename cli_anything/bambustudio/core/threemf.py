@@ -112,6 +112,14 @@ class Project3MF:
         self._data[name] = data
         self.modified = True
 
+    def remove(self, name: str) -> bool:
+        if name not in self._data:
+            return False
+        del self._data[name]
+        self._infos = [i for i in self._infos if i.filename != name]
+        self.modified = True
+        return True
+
     def snapshot(self) -> bytes:
         """Serialised archive bytes (used for undo)."""
         buf = io.BytesIO()
@@ -306,6 +314,7 @@ def parse_slice_info(xml: bytes) -> dict[str, Any]:
                     "id": _int(f.get("id")),
                     "type": f.get("type"),
                     "color": f.get("color"),
+                    "filament_id": f.get("tray_info_idx"),
                     "used_g": float(f.get("used_g") or 0),
                     "used_m": float(f.get("used_m") or 0),
                     "used_for_object": f.get("used_for_object"),

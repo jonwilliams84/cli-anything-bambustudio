@@ -1,6 +1,6 @@
 ---
 name: "cli-anything-bambustudio"
-description: "Drive the real Bambu Studio slicer from the shell: inspect and edit project 3MFs (plates, parts, filament slots, settings), slice with a chosen bambu-studio version (02.07 / 02.09 / any install or portable copy), and VERIFY after every slice that the filaments the parts are assigned are the filaments actually used. Bambu Studio 02.09 says Success while collapsing multi-colour projects onto filament 1 when project_settings carries a global wall/sparse/solid_infill_filament > 0; this harness exits 3 with the cause and a one-command fix (fix-feature-filaments). Also: per-plate time/grams/filament changes, thumbnails, G-code extraction, a regression probe for any exe, preview bundles."
+description: "Drive the real Bambu Studio slicer from the shell: inspect and edit project 3MFs (plates, parts, filament slots, settings), slice with a chosen bambu-studio version (02.07 / 02.09 / any install or portable copy), and VERIFY after every slice that the filaments the parts are assigned are the filaments actually used. Bambu Studio 02.09 says Success while collapsing multi-colour projects onto filament 1 when project_settings carries a global wall/sparse/solid_infill_filament > 0; this harness exits 3 with the cause and a one-command fix (fix-feature-filaments). Also: per-plate time/grams/filament changes, thumbnails, G-code extraction, a regression probe for any exe, preview bundles. Swap the filament preset of a project (PETG file to PLA Matte, bed 45 C, add or remove slots), check the final G-code against what was asked, make one picture of all plates, and print: printer and AMS status, does a sliced file fit the loaded filament (ams_mapping), upload over FTPS and start through Home Assistant."
 ---
 
 # cli-anything-bambustudio
@@ -70,6 +70,7 @@ Read and edit a project 3MF (plates, objects, parts, filaments, settings).
 | `get-setting` | Read one key from project_settings.config. |
 | `set-setting` | Set a project_settings.config key (lists: comma-separated or --index). |
 | `fix-feature-filaments` | Zero global wall/sparse/solid filament so part colours survive Bambu Studio 02.09+. |
+| `retarget` | Swap the whole filament preset, add or remove slots, override values (bed, nozzle, any setting). |
 | `rename-plate` | Rename a plate. |
 | `make-test` | Write a tiny multi-colour test project (boxes on an X1C plate). |
 
@@ -83,6 +84,28 @@ Read sliced exports (.gcode.3mf) and result.json without re-slicing.
 | `thumbnails` | Extract Bambu Studio's own plate renders from a sliced 3MF. |
 | `gcode` | Extract one plate's G-code and summarise its tool changes. |
 | `result` | Summarise a result.json (optionally verifying it against the project). |
+| `settings` | What the final G-code will do; `--expect KEY=VALUE` fails (exit 5) on a difference. |
+| `sheet` | One picture of all sliced plates with name, time and weight. |
+
+### Filament
+
+Filament presets of the installed Bambu Studio (names for `project retarget`).
+
+| Command | Description |
+|---------|-------------|
+| `list` | Preset names containing every given word. |
+| `show` | One preset with its inheritance resolved. |
+
+### Printer
+
+The printer, through Home Assistant. `--printer NAME` chooses one.
+
+| Command | Description |
+|---------|-------------|
+| `status` | State, temperatures, AMS slots with type, colour and remaining amount. Read-only. |
+| `check` | Does a sliced file fit the loaded filament? Gives the `ams_mapping` (exit 6 if not). Read-only. |
+| `upload` | Copy the sliced file to the printer over FTPS. Needs `--confirm`. |
+| `start` | START the print. Needs `--confirm`. |
 
 ### Exe
 
@@ -97,12 +120,12 @@ Choose which Bambu Studio executable/version the harness drives.
 
 ### Config
 
-Harness settings (exe, workdir, datadir, timeout).
+Harness settings (exe, workdir, datadir, timeouts, printer).
 
 | Command | Description |
 |---------|-------------|
 | `show` | Show the harness config and where it lives. |
-| `set` | Set exe, workdir, datadir (isolated|appdata|PATH) or timeout. |
+| `set` | Set a key that `config show` lists. |
 
 ### Preview
 
@@ -134,6 +157,19 @@ cli-anything-bambustudio project set-extruder model.3mf 6 3 --part 2   # object 
 cli-anything-bambustudio --json slice model.3mf --plate 1 -o out/
 ```
 
+### Print a project with the filament that is loaded
+
+```bash
+cli-anything-bambustudio --json printer status                    # what is in the AMS
+cli-anything-bambustudio project retarget frame.3mf --preset "Bambu PLA Matte @BBL X1C" --bed 45 -o pla.3mf
+cli-anything-bambustudio --json slice pla.3mf --plate 1 -o out/
+cli-anything-bambustudio --json inspect settings out/pla.gcode.3mf --expect bed=45 --expect type=PLA
+cli-anything-bambustudio --json printer check out/pla.gcode.3mf   # read ams_mapping and warnings
+# Only when the user has asked for the print:
+cli-anything-bambustudio --json printer upload out/pla.gcode.3mf --confirm
+cli-anything-bambustudio --json printer start out/pla.gcode.3mf --confirm
+```
+
 ### Qualify a Bambu Studio install
 
 ```bash
@@ -156,7 +192,8 @@ cli-anything-bambustudio
 1. **Always use `--json`**. On failure, stdout is still JSON (`{"ok": false, "error": ...}` or the
    full slice report) and stderr carries `Error: ...`.
 2. **Exit codes matter:** 0 ok · 1 error · 2 usage · **3 COLOUR COLLAPSE** · 4 slicer error
-   (`return_code`/`error_name` in the report) · 5 lint errors / probe regression.
+   (`return_code`/`error_name` in the report, or `stopped` when it opened a window or stalled) ·
+   5 lint errors / probe regression / `--expect` mismatch · 6 printer check failed or refused.
 3. **Never trust `error_string: "Success."` on its own.** Read `verification.ok`,
    `verification.plates[].missing`, `likely_cause` and `fix` in the slice report.
 4. Run `project lint` before slicing. A `GLOBAL_FEATURE_FILAMENT_OVERRIDE` error means
@@ -169,6 +206,12 @@ cli-anything-bambustudio
    harness stages and converts paths itself; do not pass Windows paths in.
 7. Per-plate facts are in the report's `plates[]`: `time_s`, `time`, `weight_g`,
    `filament_change_times`, `filaments[{id, grams, colour}]` and `warning_message`.
+8. Never edit per-filament lists by hand to add a slot. Use `project retarget`; `project lint`
+   shows wrong lengths (`FILAMENT_LIST_LENGTH`, `FILAMENT_INDEX_INCOMPLETE`).
+9. `printer upload` and `printer start` act on a real machine. Pass `--confirm` only when the user
+   asked for that print, after reading `printer check`. Look at the colours: another colour is a
+   warning, not a refusal. Never put the access code on a command line or in a reply; the
+   harness reads it from a file, `$BAMBU_ACCESS_CODE` or a configured command.
 
 ## Preview (producer vs consumer)
 
@@ -181,4 +224,4 @@ cli-anything-bambustudio
 
 ## Version
 
-1.0.0
+1.1.0

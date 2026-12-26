@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from cli_anything.bambustudio.core.filament_layout import lint_lengths
 from cli_anything.bambustudio.core.threemf import FEATURE_KEYS, Project3MF, ThreeMFError
 
 HEX_COLOUR = re.compile(r"^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
@@ -189,7 +190,7 @@ def info(proj: Project3MF) -> dict[str, Any]:
         "objects": asg["objects"],
         "plates": asg["plates"],
     }
-    res["lint"] = lint(res)
+    res["lint"] = lint(res) + lint_lengths(settings)
     return res
 
 

@@ -90,7 +90,81 @@ Pytest temp dirs go under `~/.cache/cli-anything-bambustudio/pytest` (see
    * *Operations:* make-test → set-filament → slice → thumbnails.
    * *Verified:* `slice_info` records the new colour; the thumbnails are PNGs.
 
-## Part 2 — Test results
+### Plan for 1.1.0 (list lengths, retarget, stopped runs, printer)
+
+| File | Kind | Tests |
+|------|------|-------|
+| `test_filaments.py` | Unit: list-length lint, preset inheritance on a small profile tree, retarget, G-code settings, plate sheet | in CI |
+| `test_watch.py` | Unit: dialog, stall and timeout detection with a stand-in executable; the stop command matches only this run | in CI |
+| `test_printer.py` | Status, matching, refusals, upload and start against fakes. One test uses the real `cli-anything-homeassistant` command against a fake server; it is skipped when that is not installed (CI) | in CI |
+| `test_full_e2e.py` | + `TestStoppedRuns`, `TestRetargetReal` on the real Bambu Studio | local |
+
+* **No test reaches a real printer or Home Assistant.** `conftest.py` points the HA connection at a
+  closed port; `fakes.py` holds the fake FTPS server (implicit TLS, certificates made at run time)
+  and the fake HA server.
+* **Real slices run one at a time.** Before each one the tests wait until no other
+  `bambu-studio.exe --slice` runs on the PC.
+* **The access code must not leak:** every printer test checks the output; the fake server
+  repeats a wrong password in its error on purpose.
+
+## Part 2 — Test results, 1.1.0
+
+Run on 2026-12-26: WSL2, Bambu Studio 02.09.02.62 (installed) and 02.07.01.62 (portable).
+
+| Suite | Tests | Passed | Time |
+|-------|-------|--------|------|
+| Unit (`-m "not integration"`), Python 3.12 and 3.10 | 179 | 179 | ~21 s |
+| Integration, real Bambu Studio | 24 | 24 | 126 s, with waits for other slices on the PC |
+| **Total** | **203** | **203 (100%)** | |
+
+All 96 tests of 1.0.0 are included and pass. Unit coverage is 78% (CI floor 60%).
+
+```
+cli_anything/bambustudio/tests/test_full_e2e.py::TestDiscovery::test_both_versions_found PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestKnownGood207::test_cat_slices_in_four_colours PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestRegression209::test_cat_collapse_detected PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestRegression209::test_fix_feature_filaments_restores_colours PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProgrammaticFixture::test_two_colour[02.09-0-expected0] PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProgrammaticFixture::test_two_colour[02.09-1-expected1] PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProgrammaticFixture::test_two_colour[02.07-0-expected2] PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProgrammaticFixture::test_two_colour[02.07-1-expected3] PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProbe::test_probe_207_ok PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestProbe::test_probe_209_regression PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestWorkflow::test_recolour_fix_slice_thumbnails_verify PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestStoppedRuns::test_window_is_reported_and_only_this_run_stopped PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestStoppedRuns::test_killed_command_leaves_no_slicer_behind PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestRetargetReal::test_retarget_slice_and_check_gcode PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestRetargetReal::test_incomplete_self_index_really_uses_slot_1 PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestPreview::test_capture_and_latest PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_help PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_project_info_json PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_exe_list_json PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_slice_209_exits_3 PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_slice_207_exits_0 PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_slice_209_with_fix_exits_0 PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_doctor_probe_all PASSED
+cli_anything/bambustudio/tests/test_full_e2e.py::TestCLISubprocess::test_full_cli_workflow PASSED
+```
+
+**Proved on the real slicer**
+
+* A project with a short `inherits_group` opens "Bambu Studio - Out of Memory" on 02.09. The run
+  is stopped after 2 to 5 s with the window's title and text, exactly one Windows process is
+  stopped, and none of this run is left. The same holds when the command gets SIGTERM.
+* A retargeted project (PLA Matte, one slot added, bed 45, 4 walls) slices with "Success." and
+  the G-code commands bed 45 and nozzle 220.
+* With an incomplete `filament_self_index` or `filament_extruder_variant`, slot 2 prints at slot
+  1's temperature although the slicer says "Success."; with both complete it does not.
+* By hand: `printer status` and `printer check` read a real printer through Home Assistant.
+
+**Proved only against fakes**
+
+* `printer upload` and `printer start`. Not known until the first real use: whether the
+  certificate shipped with Bambu Studio verifies the printer's TLS certificate, and whether the
+  certificate's name is the serial number. If not, the upload stops before the code is sent.
+* Stall detection (no CPU time) has not been seen on a real slicer run.
+
+## Results of 1.0.0 (2026-12-01)
 
 Run on 2026-12-01: WSL2 (Linux 6.18 microsoft), Python 3.12, Bambu Studio
 02.09.02.62 (installed) and 02.07.01.62 (portable). The command was:

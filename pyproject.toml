@@ -113,6 +113,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pytest.ini_options]
+testpaths = ["cli_anything/bambustudio/tests"]
 addopts = "--strict-markers"
 markers = [
     "integration: drives the real bambu-studio executable (deselected in CI with -m \"not integration\"; required locally)",
